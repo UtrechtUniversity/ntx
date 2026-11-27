@@ -17,7 +17,10 @@ from .models import (
     Project,
 )
 from .reports.plotly.activity_comparison import build_activity_comparison_cards
-from .reports.service import build_project_report_payload
+from .reports.service import (
+    _filter_result_for_condition_selection,
+    build_project_report_payload,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -372,3 +375,172 @@ def test_project_report_api_returns_json(admin_client):
     assert payload["cards"]
     assert payload["cards"][0]["type"] == "plotly"
     assert payload["cards"][0]["figure"]["data"]
+
+
+def test_project_report_payload_applies_chemical_and_concentration_filters_to_cards():
+    project = Project.objects.create(name="Report Filtered Cards Project")
+    unit = ConcentrationUnit.objects.create(name="uM", symbol="uM", slug="um")
+    control = Chemical.objects.create(name="DMSO")
+    chem_a = Chemical.objects.create(name="ChemA")
+    chem_b = Chemical.objects.create(name="ChemB")
+
+    experiment = Experiment.objects.create(
+        project=project,
+        code="EXP-MULTI-CHEM-DOSE",
+        type=ExposureType.ACUTE,
+        default_concentration_unit=unit,
+    )
+    for name, chemical, concentration, is_control, well in [
+        ("Control", control, None, True, "A1"),
+        ("ChemA 1 uM", chem_a, "1", False, "A2"),
+        ("ChemA 10 uM", chem_a, "10", False, "A3"),
+        ("ChemB 1 uM", chem_b, "1", False, "A4"),
+    ]:
+        Condition.objects.create(
+            experiment=experiment,
+            name=name,
+            chemical=chemical,
+            concentration=concentration,
+            unit=unit,
+            is_control=is_control,
+            wells=[well],
+        )
+
+    NeuronalMetricsFrame.objects.create(
+        experiment=experiment,
+        div=0,
+        metrics_json=_metrics_payload(
+            wells=["A1", "A2", "A3", "A4"],
+            params=["number_of_spikes"],
+            ratios=[[1, 2, 3, 4]],
+        ),
+        qc_json=_qc_payload(wells=["A1", "A2", "A3", "A4"]),
+    )
+
+    payload = build_project_report_payload(
+        project,
+        plot="activity_comparison",
+        params=["number_of_spikes"],
+        chemicals=["ChemA"],
+        concentrations=["1"],
+    )
+
+    assert payload["selected_chemicals"] == ["ChemA"]
+    assert payload["selected_concentrations"] == ["1"]
+    assert len(payload["cards"]) == 1
+    card = payload["cards"][0]
+    assert card["meta"]["chemical"] == "ChemA"
+    assert card["meta"]["condition_labels"] == ["DMSO (control)", "ChemA 1 uM"]
+    assert [trace["name"] for trace in card["figure"]["data"]] == [
+        "DMSO (control)",
+        "ChemA 1 uM",
+    ]
+
+
+def test_filter_result_retains_only_relevant_controls_and_control_map_entries():
+    project = Project.objects.create(name="Report Multi Control Filter Project")
+    unit = ConcentrationUnit.objects.create(name="uM", symbol="uM", slug="um")
+    ctrl_dmso = Chemical.objects.create(name="DMSO")
+    ctrl_water = Chemical.objects.create(name="Water")
+    chem_a = Chemical.objects.create(name="ChemA")
+    chem_b = Chemical.objects.create(name="ChemB")
+
+    exp1 = Experiment.objects.create(
+        project=project,
+        code="EXP-CTRL-1",
+        type=ExposureType.ACUTE,
+        default_concentration_unit=unit,
+    )
+    Condition.objects.create(
+        experiment=exp1,
+        name="Control",
+        chemical=ctrl_dmso,
+        concentration=None,
+        unit=unit,
+        is_control=True,
+        wells=["A1"],
+    )
+    Condition.objects.create(
+        experiment=exp1,
+        name="ChemA 1 uM",
+        chemical=chem_a,
+        concentration="1",
+        unit=unit,
+        is_control=False,
+        wells=["A2"],
+    )
+    Condition.objects.create(
+        experiment=exp1,
+        name="ChemA 10 uM",
+        chemical=chem_a,
+        concentration="10",
+        unit=unit,
+        is_control=False,
+        wells=["A3"],
+    )
+    NeuronalMetricsFrame.objects.create(
+        experiment=exp1,
+        div=0,
+        metrics_json=_metrics_payload(
+            wells=["A1", "A2", "A3"],
+            params=["number_of_spikes"],
+            ratios=[[1, 2, 3]],
+        ),
+        qc_json=_qc_payload(wells=["A1", "A2", "A3"]),
+    )
+
+    exp2 = Experiment.objects.create(
+        project=project,
+        code="EXP-CTRL-2",
+        type=ExposureType.ACUTE,
+        default_concentration_unit=unit,
+    )
+    Condition.objects.create(
+        experiment=exp2,
+        name="Control",
+        chemical=ctrl_water,
+        concentration=None,
+        unit=unit,
+        is_control=True,
+        wells=["B1"],
+    )
+    Condition.objects.create(
+        experiment=exp2,
+        name="ChemB 1 uM",
+        chemical=chem_b,
+        concentration="1",
+        unit=unit,
+        is_control=False,
+        wells=["B2"],
+    )
+    NeuronalMetricsFrame.objects.create(
+        experiment=exp2,
+        div=0,
+        metrics_json=_metrics_payload(
+            wells=["B1", "B2"],
+            params=["number_of_spikes"],
+            ratios=[[1, 5]],
+        ),
+        qc_json=_qc_payload(wells=["B1", "B2"]),
+    )
+
+    result = run_experiment_analysis([exp1.id, exp2.id])
+    filtered = _filter_result_for_condition_selection(
+        result,
+        chemicals=["ChemA"],
+        concentrations=["1"],
+    )
+
+    assert [c.label for c in filtered.labels.conditions] == ["ChemA 1 uM", "DMSO (control)"]
+    assert filtered.labels.control_map == {
+        "DMSO (control)": "DMSO (control)",
+        "ChemA 1 uM": "DMSO (control)",
+    }
+    assert {obs.condition_label for obs in filtered.post_outlier} == {
+        "ChemA 1 uM",
+        "DMSO (control)",
+    }
+    assert {agg.condition_label for agg in filtered.aggregates} == {
+        "ChemA 1 uM",
+        "DMSO (control)",
+    }

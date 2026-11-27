@@ -189,9 +189,6 @@ def build_project_report_payload(
             concentrations=filters.selected_concentrations,
         )
 
-    selected_outlier_method = OutlierMethod(outlier_method or project.outlier_method)
-    result = run_experiment_analysis(experiment_ids, outlier_method=selected_outlier_method)
-
     normalized_selected_wells: list[str] | None = None
     normalized_selected_wells_mode: Literal["mean", "individual"] | None = None
     active_wells: set[str] = set()
@@ -414,9 +411,12 @@ def _filter_result_for_condition_selection(
     if not matched_non_control:
         raise ValueError("No conditions match the requested chemical/concentration selection.")
 
-    for condition in result.labels.conditions:
-        if condition.is_control and condition.label in result.labels.control_map:
-            selected_labels.add(condition.label)
+    relevant_controls = {
+        result.labels.control_map[label]
+        for label in selected_labels
+        if label in result.labels.control_map
+    }
+    selected_labels.update(relevant_controls)
 
     filtered_conditions = [
         condition for condition in result.labels.conditions if condition.label in selected_labels
@@ -424,7 +424,7 @@ def _filter_result_for_condition_selection(
     filtered_control_map = {
         key: value
         for key, value in result.labels.control_map.items()
-        if key in selected_labels or value in selected_labels
+        if key in selected_labels and value in selected_labels
     }
 
     return AnalysisPipelineResult(
