@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 import plotly.graph_objects as go
 
-from ntx.analysis.dtos import AnalysisPipelineResult, ConditionInfo, ParamInfo
+from ntx.analysis.dtos import AnalysisPipelineResult, ConditionInfo, Observation, ParamInfo
 from ntx.analysis.stats import run_tukey_pairwise_against_control
 
 from .contracts import PlotlyCard, PlotlyFigure
@@ -50,24 +50,24 @@ def build_activity_comparison_cards(
         for record in result.aggregates
         if record.div == 0
     }
-    observation_values: dict[tuple[str, str], list[tuple[float, int]]] = {
-        (obs.condition_label, obs.param): []
-        for obs in result.post_outlier
-        if obs.value is not None and obs.param in {param.key for param in result.labels.params}
-    }
+    observation_values: dict[tuple[str, str], list[tuple[float, int]]] = {}
+    observations_by_param: dict[str, list[Observation]] = {}
+    div0_experiment_ids: set[int] = set()
     for obs in result.post_outlier:
-        if obs.value is not None:
-            observation_values.setdefault((obs.condition_label, obs.param), []).append(
-                (obs.value, obs.experiment_id)
-            )
+        if obs.div != 0 or obs.value is None or obs.param not in param_lookup:
+            continue
+        observation_values.setdefault((obs.condition_label, obs.param), []).append(
+            (obs.value, obs.experiment_id)
+        )
+        observations_by_param.setdefault(obs.param, []).append(obs)
+        div0_experiment_ids.add(obs.experiment_id)
 
     experiment_color_map: dict[int, str] = {}
     experiment_legend: list[dict[str, Any]] = []
     if color_by_experiment:
-        experiment_ids = sorted({obs.experiment_id for obs in result.post_outlier})
         experiment_color_map = {
             experiment_id: EXPERIMENT_COLOR_PALETTE[index % len(EXPERIMENT_COLOR_PALETTE)]
-            for index, experiment_id in enumerate(experiment_ids)
+            for index, experiment_id in enumerate(sorted(div0_experiment_ids))
         }
         # Same legend data is attached to every jitter card below - the
         # experiment set doesn't vary per card, so the frontend renders one
@@ -75,7 +75,7 @@ def build_activity_comparison_cards(
         # inside each individual chart.
         experiment_legend = [
             {"experiment_id": experiment_id, "label": f"Experiment {experiment_id}", "color": color}
-            for experiment_id, color in sorted(experiment_color_map.items())
+            for experiment_id, color in experiment_color_map.items()
         ]
 
     # # One panel per chemical keeps each chart to a short, readable dose series
@@ -102,9 +102,8 @@ def build_activity_comparison_cards(
         # and pairwise_tukeyhsd overhead once per chemical for no benefit.
         significance_stars_by_condition: dict[str, str] = {}
         if activity_comparison_mode == "jitter":
-            param_observations = [obs for obs in result.post_outlier if obs.param == param.key]
             significance_stars_by_condition = _build_condition_significance_stars(
-                param_observations, conditions, param.key
+                observations_by_param.get(param.key, []), conditions, param.key
             )
 
         for chemical, chemical_conditions in chemical_groups:
@@ -193,7 +192,7 @@ def _slugify(value: str) -> str:
 
 
 def _build_condition_significance_stars(
-    observations: list[Any],
+    observations: Sequence[Observation],
     conditions: list[ConditionInfo],
     param_key: str,
 ) -> dict[str, str]:
