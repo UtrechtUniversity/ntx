@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -22,6 +21,7 @@ from .text import escape_plot_text
 from .theme import DEFAULT_PLOTLY_CONFIG, apply_theme
 
 HOVER_TEMPLATE = "%{x}<br>%{y:.2f}%<extra></extra>"
+JITTER_HOVER_TEMPLATE = "%{x}<br>Well: %{customdata}<br>%{y:.2f}%<extra></extra>"
 
 # Fixed palette for coloring individual experiments' dots when
 # color_by_experiment is on. Assigned cyclically by sorted experiment_id, so
@@ -122,7 +122,7 @@ def build_activity_comparison_cards(
                 param.key,
             )
 
-        for panel in panels:
+        for panel_index, panel in enumerate(panels):
             panel_condition_labels = {c.label for c in panel.conditions}
             significance_stars = {
                 condition_label: stars
@@ -146,17 +146,16 @@ def build_activity_comparison_cards(
             )
             figure_json = serialize_figure(fig)
             condition_labels = [escape_plot_text(c.label) for c in panel.conditions]
-            title = escape_plot_text(param.label)
+            title = param.label
             if panel.chemical:
                 title = f"{title} \u2014 {panel.chemical}"
             if panel.qualify_control:
                 title = f"{title} \u2014 {panel.control_label or 'No control'}"
-            card_id = f"activity_comparison:{param.key}:{_slugify(panel.chemical) or 'all'}"
-            if panel.qualify_control:
-                card_id = f"{card_id}:{_slugify(panel.control_label or '') or 'no-control'}"
             cards.append(
                 PlotlyCard(
-                    id=card_id,
+                    # Panels are unique per (chemical, control), so the index is a
+                    # collision-free Alpine key.
+                    id=f"activity_comparison:{param.key}:{panel_index}",
                     title=title,
                     figure=PlotlyFigure(**figure_json),
                     config=dict(DEFAULT_PLOTLY_CONFIG),
@@ -194,7 +193,7 @@ def _group_conditions_for_panels(
     reference lines/bands and Tukey tests stay paired with the right control.
     When a chemical spans multiple controls (for example mixed-sex cohorts with
     separate controls), it is split into one panel per control and marked so the
-    title and card ID distinguish the panels. If there are no non-control
+    title distinguishes the panels. If there are no non-control
     conditions at all, everything is returned as one unlabeled panel rather than
     producing zero cards.
     """
@@ -259,11 +258,6 @@ def _group_conditions_for_panels(
                 )
             )
     return panels
-
-
-def _slugify(value: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
-    return slug
 
 
 def _collect_panel_stats(
@@ -396,7 +390,9 @@ def _build_jitter_figure(
     REF_LINE_COLOR = "rgba(30, 30, 30, 0.55)"
     REF_BAND_COLOR = "rgba(30, 30, 30, 0.10)"
 
+    min_y = 0.0
     max_y = 0.0
+    has_y_data = False
 
     # Control reference: real control mean (dotted line) +/- SEM (shaded band),
     # drawn first so the dots and mean bars sit on top of it.
@@ -419,32 +415,40 @@ def _build_jitter_figure(
                     line_width=0,
                     layer="below",
                 )
+            min_y = min(min_y, control_mean - control_sem)
             max_y = max(max_y, control_mean + control_sem)
+            has_y_data = True
 
     labels: list[str] = []
+    pending_stars: list[tuple[int, str, float | None]] = []
     experiment_color_map = experiment_color_map or {}
     for idx, condition in enumerate(panel.conditions):
         label = escape_plot_text(condition.label)
         labels.append(label)
-        values = [
-            (obs.value, obs.experiment_id)
-            for obs in panel_observations.get(condition.label, [])
-            if obs.value is not None
+        observations = [
+            obs for obs in panel_observations.get(condition.label, []) if obs.value is not None
         ]
 
-        if values and color_by_experiment:
+        if observations and color_by_experiment:
             # One trace per experiment within this condition, each colored
             # from the shared experiment_color_map so a given experiment's
             # color stays consistent across every condition/panel.
-            values_by_experiment: dict[int, list[float]] = {}
-            for value, experiment_id in values:
-                values_by_experiment.setdefault(experiment_id, []).append(value * 100)
-            for experiment_id in sorted(values_by_experiment):
-                y_values_for_experiment = values_by_experiment[experiment_id]
+            obs_by_experiment: dict[int, list[tuple[float, str]]] = {}
+            for obs in observations:
+                assert obs.value is not None
+                obs_by_experiment.setdefault(obs.experiment_id, []).append(
+                    (obs.value * 100, escape_plot_text(obs.well))
+                )
+            for experiment_id in sorted(obs_by_experiment):
+                points_for_experiment = obs_by_experiment[experiment_id]
+                y_values_for_experiment = [value for value, _well in points_for_experiment]
+                wells_for_experiment = [well for _value, well in points_for_experiment]
                 fig.add_trace(
                     go.Box(
+                        name=f"Experiment {experiment_id}",
                         x=[label] * len(y_values_for_experiment),
                         y=y_values_for_experiment,
+                        customdata=wells_for_experiment,
                         boxpoints="all",
                         jitter=0.5,
                         pointpos=0,
@@ -457,19 +461,25 @@ def _build_jitter_figure(
                         line={"color": "rgba(0,0,0,0)"},
                         fillcolor="rgba(0,0,0,0)",
                         showlegend=False,
-                        offsetgroup=str(experiment_id),
                         hoveron="points",
-                        hovertemplate=HOVER_TEMPLATE,
+                        hovertemplate=(
+                            f"%{{x}}<br>Experiment {experiment_id}<br>"
+                            "Well: %{customdata}<br>%{y:.2f}%<extra></extra>"
+                        ),
                     )
                 )
-            max_y = max(max_y, max(v for vs in values_by_experiment.values() for v in vs))
-            y_values = [v for vs in values_by_experiment.values() for v in vs]
-        elif values:
-            y_values = [value * 100 for value, _experiment_id in values]
+            y_values = [value for points in obs_by_experiment.values() for value, _well in points]
+            min_y = min(min_y, min(y_values))
+            max_y = max(max_y, max(y_values))
+            has_y_data = True
+        elif observations:
+            y_values = [obs.value * 100 for obs in observations if obs.value is not None]
+            wells = [escape_plot_text(obs.well) for obs in observations if obs.value is not None]
             fig.add_trace(
                 go.Box(
                     x=[label] * len(y_values),
                     y=y_values,
+                    customdata=wells,
                     boxpoints="all",
                     jitter=0.5,
                     pointpos=0,
@@ -479,10 +489,12 @@ def _build_jitter_figure(
                     fillcolor="rgba(0,0,0,0)",
                     showlegend=False,
                     hoveron="points",
-                    hovertemplate=HOVER_TEMPLATE,
+                    hovertemplate=JITTER_HOVER_TEMPLATE,
                 )
             )
+            min_y = min(min_y, min(y_values))
             max_y = max(max_y, max(y_values))
+            has_y_data = True
         else:
             # No data for this condition - add an invisible, data-less trace
             # anyway so the category still appears on the axis (mirrors how
@@ -517,11 +529,22 @@ def _build_jitter_figure(
                 y1=mean,
                 line={"color": MEAN_COLOR, "width": 3},
             )
+            min_y = min(min_y, mean)
             max_y = max(max_y, mean)
+            has_y_data = True
 
         star_text = significance_stars.get(condition.label)
         if star_text and not condition.is_control:
-            bracket_y = max(y_values) * 1.06 if y_values else max_y * 1.06
+            column_values = [*y_values, *([mean] if mean is not None else [])]
+            column_top = max(column_values) if column_values else None
+            pending_stars.append((idx, star_text, column_top))
+
+    if pending_stars:
+        data_span = max_y - min_y
+        bracket_offset = max(data_span * 0.06, 5.0)
+        for idx, star_text, column_top in pending_stars:
+            base_y = column_top if column_top is not None else max_y
+            bracket_y = base_y + bracket_offset
             fig.add_shape(
                 type="line",
                 x0=idx - MEAN_HALF_WIDTH,
@@ -540,7 +563,15 @@ def _build_jitter_figure(
                 xanchor="center",
                 yanchor="bottom",
             )
-            max_y = max(max_y, bracket_y * 1.12)
+            max_y = max(max_y, bracket_y + bracket_offset * 1.5)
+            has_y_data = True
+
+    y_range: list[float] | None = None
+    if has_y_data:
+        final_span = max(max_y - min_y, 1.0)
+        y_min = min_y - final_span * 0.08 if min_y < 0 else 0.0
+        y_max = max_y + max(final_span * 0.12, 5.0)
+        y_range = [y_min, y_max]
 
     fig.update_layout(
         showlegend=False,
@@ -568,7 +599,7 @@ def _build_jitter_figure(
         rangemode="tozero",
         tickfont={"size": 11},
         title_font={"size": 12},
-        range=[0, max_y * 1.15 if max_y else None],
+        range=y_range,
         automargin=True,
     )
     return fig

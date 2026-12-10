@@ -48,7 +48,7 @@ def _build_activity_comparison(
         result,
         params=ctx.params or [],
         activity_comparison_mode=ctx.activity_comparison_mode,
-        color_by_experiment=bool(getattr(ctx, "color_by_experiment", False)),
+        color_by_experiment=ctx.color_by_experiment,
     )
 
 
