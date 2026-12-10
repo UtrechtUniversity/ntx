@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import plotly.graph_objects as go
 
-from ntx.analysis.dtos import AnalysisPipelineResult, ConditionInfo, Observation, ParamInfo
+from ntx.analysis.dtos import (
+    AggregateRecord,
+    AnalysisPipelineResult,
+    ConditionInfo,
+    Observation,
+    ParamInfo,
+)
 from ntx.analysis.stats import run_tukey_pairwise_against_control
 
 from .contracts import PlotlyCard, PlotlyFigure
@@ -44,22 +51,28 @@ def build_activity_comparison_cards(
         return []
 
     param_lookup = {param.key: param for param in result.labels.params}
+    requested_params: list[ParamInfo] = []
+    for param_key in params:
+        param = param_lookup.get(param_key)
+        if param is None:
+            raise ValueError(f"Unknown parameter requested for activity comparison: {param_key}")
+        requested_params.append(param)
+    requested_param_keys = {param.key for param in requested_params}
+
     conditions = sorted(result.labels.conditions, key=_condition_sort_key)
     aggregates = {
         (record.condition_label, record.param): record
         for record in result.aggregates
-        if record.div == 0
+        if record.div == 0 and record.param in requested_param_keys
     }
-    observation_values: dict[tuple[str, str], list[tuple[float, int]]] = {}
-    observations_by_param: dict[str, list[Observation]] = {}
+    observations_by_param_condition: dict[str, dict[str, list[Observation]]] = {}
     div0_experiment_ids: set[int] = set()
     for obs in result.post_outlier:
-        if obs.div != 0 or obs.value is None or obs.param not in param_lookup:
+        if obs.div != 0 or obs.value is None or obs.param not in requested_param_keys:
             continue
-        observation_values.setdefault((obs.condition_label, obs.param), []).append(
-            (obs.value, obs.experiment_id)
-        )
-        observations_by_param.setdefault(obs.param, []).append(obs)
+        observations_by_param_condition.setdefault(obs.param, {}).setdefault(
+            obs.condition_label, []
+        ).append(obs)
         div0_experiment_ids.add(obs.experiment_id)
 
     experiment_color_map: dict[int, str] = {}
@@ -78,60 +91,72 @@ def build_activity_comparison_cards(
             for experiment_id, color in experiment_color_map.items()
         ]
 
-    # # One panel per chemical keeps each chart to a short, readable dose series
-    # # instead of flattening every chemical's conditions onto one x-axis. The
-    # # shared control conditions are repeated in every chemical's group so each
-    # # panel still has its own reference line/band.
-    chemical_groups = _group_conditions_by_chemical(conditions)
+    # One panel per (chemical, mapped control) keeps each chart to a short,
+    # readable dose series paired with only the control relevant to its
+    # treatments.
+    panels = _group_conditions_for_panels(conditions, result.labels.control_map)
+    treatments_by_control: dict[str, set[str]] = {}
+    for panel in panels:
+        if panel.control_label is None:
+            continue
+        panel_treatments = treatments_by_control.setdefault(panel.control_label, set())
+        for condition in panel.conditions:
+            if not condition.is_control:
+                panel_treatments.add(condition.label)
 
     cards: list[PlotlyCard] = []
     card_order = 0
-    for param_key in params:
-        param = param_lookup.get(param_key)
-        if param is None:
-            raise ValueError(f"Unknown parameter requested for activity comparison: {param_key}")
+    for param in requested_params:
+        param_observations_by_condition = observations_by_param_condition.get(param.key, {})
 
-        # One Tukey run per param, across every condition - not per
-        # (param, chemical). Every chemical panel shares the same control
-        # conditions (see _group_conditions_by_chemical above), so a
-        # condition's stars vs. control come out identical whether Tukey
-        # sees just that chemical's rows or every chemical's rows at once -
-        # the per-condition subset happens inside run_tukey_pairwise_against_control
-        # either way. Running it once per param and filtering the results
-        # per chemical below avoids repeating the same DataFrame-construction
-        # and pairwise_tukeyhsd overhead once per chemical for no benefit.
+        # Run Tukey once per (param, control_label) across only the treatments
+        # mapped to that control. run_tukey_pairwise_against_control subsets to
+        # (control_label, condition) pairwise either way, so grouping by control
+        # avoids redundant runs across chemicals sharing a control while never
+        # testing a treatment against another experiment's control.
         significance_stars_by_condition: dict[str, str] = {}
         if activity_comparison_mode == "jitter":
             significance_stars_by_condition = _build_condition_significance_stars(
-                observations_by_param.get(param.key, []), conditions, param.key
+                param_observations_by_condition,
+                treatments_by_control,
+                param.key,
             )
 
-        for chemical, chemical_conditions in chemical_groups:
-            chemical_condition_labels = {c.label for c in chemical_conditions}
+        for panel in panels:
+            panel_condition_labels = {c.label for c in panel.conditions}
             significance_stars = {
                 condition_label: stars
                 for condition_label, stars in significance_stars_by_condition.items()
-                if condition_label in chemical_condition_labels
+                if condition_label in panel_condition_labels
             }
+            panel_observations = {
+                condition.label: param_observations_by_condition.get(condition.label, [])
+                for condition in panel.conditions
+            }
+            panel_stats = _collect_panel_stats(panel, param.key, aggregates=aggregates)
 
             fig = _build_param_figure(
-                param,
-                chemical_conditions,
-                aggregates,
-                observation_values=observation_values,
+                panel,
+                panel_stats=panel_stats,
+                panel_observations=panel_observations,
                 activity_comparison_mode=activity_comparison_mode,
                 significance_stars=significance_stars,
                 color_by_experiment=color_by_experiment,
                 experiment_color_map=experiment_color_map,
             )
             figure_json = serialize_figure(fig)
-            condition_labels = [escape_plot_text(c.label) for c in chemical_conditions]
+            condition_labels = [escape_plot_text(c.label) for c in panel.conditions]
             title = escape_plot_text(param.label)
-            if chemical:
-                title = f"{title} \u2014 {chemical}"
+            if panel.chemical:
+                title = f"{title} \u2014 {panel.chemical}"
+            if panel.qualify_control:
+                title = f"{title} \u2014 {panel.control_label or 'No control'}"
+            card_id = f"activity_comparison:{param.key}:{_slugify(panel.chemical) or 'all'}"
+            if panel.qualify_control:
+                card_id = f"{card_id}:{_slugify(panel.control_label or '') or 'no-control'}"
             cards.append(
                 PlotlyCard(
-                    id=f"activity_comparison:{param.key}:{_slugify(chemical) or 'all'}",
+                    id=card_id,
                     title=title,
                     figure=PlotlyFigure(**figure_json),
                     config=dict(DEFAULT_PLOTLY_CONFIG),
@@ -141,7 +166,8 @@ def build_activity_comparison_cards(
                         "param_key": param.key,
                         "condition_labels": condition_labels,
                         "activity_comparison_mode": activity_comparison_mode,
-                        "chemical": chemical,
+                        "chemical": panel.chemical,
+                        "control_label": panel.control_label,
                         "experiment_legend": experiment_legend,
                     },
                 )
@@ -150,40 +176,89 @@ def build_activity_comparison_cards(
     return cards
 
 
-def _group_conditions_by_chemical(
-    conditions: list[ConditionInfo],
-) -> list[tuple[str, list[ConditionInfo]]]:
-    """Group conditions by chemical for per-chemical panels.
+@dataclass(frozen=True, slots=True)
+class _ConditionPanel:
+    chemical: str
+    control_label: str | None
+    conditions: list[ConditionInfo]
+    qualify_control: bool
 
-    Control conditions are shared - included in every chemical's group,
-    sorted alongside that chemical's own conditions - so each panel keeps
-    its own control reference rather than needing a separate control-only
-    panel. If there are no non-control conditions at all (e.g. a project
-    with only control data selected), everything is returned as one
-    unlabeled group rather than producing zero cards.
+
+def _group_conditions_for_panels(
+    conditions: list[ConditionInfo],
+    control_map: Mapping[str, str],
+) -> list[_ConditionPanel]:
+    """Group conditions by (chemical, mapped control) for activity-comparison panels.
+
+    Each panel receives only the control mapped to its treatment conditions so
+    reference lines/bands and Tukey tests stay paired with the right control.
+    When a chemical spans multiple controls (for example mixed-sex cohorts with
+    separate controls), it is split into one panel per control and marked so the
+    title and card ID distinguish the panels. If there are no non-control
+    conditions at all, everything is returned as one unlabeled panel rather than
+    producing zero cards.
     """
-    control_conditions = [c for c in conditions if c.is_control]
+    control_conditions = sorted(
+        (c for c in conditions if c.is_control),
+        key=_condition_sort_key,
+    )
+    control_by_label = {c.label: c for c in control_conditions}
+    sole_control_label = control_conditions[0].label if len(control_conditions) == 1 else None
     treatment_conditions = [c for c in conditions if not c.is_control]
 
+    if not treatment_conditions:
+        return [
+            _ConditionPanel(
+                chemical="",
+                control_label=sole_control_label,
+                conditions=control_conditions,
+                qualify_control=False,
+            )
+        ]
+
     chemicals_in_order: list[str] = []
-    by_chemical: dict[str, list[ConditionInfo]] = {}
+    by_chemical: dict[str, dict[str | None, list[ConditionInfo]]] = {}
     for condition in treatment_conditions:
+        mapped_control = control_map.get(condition.label)
+        if mapped_control in control_by_label:
+            resolved_control: str | None = mapped_control
+        elif mapped_control is None and sole_control_label is not None:
+            resolved_control = sole_control_label
+        else:
+            resolved_control = None
+
         chemical = condition.chemical
         if chemical not in by_chemical:
             chemicals_in_order.append(chemical)
-            by_chemical[chemical] = []
-        by_chemical[chemical].append(condition)
+            by_chemical[chemical] = {}
+        by_chemical[chemical].setdefault(resolved_control, []).append(condition)
 
-    if not chemicals_in_order:
-        return [("", sorted(control_conditions, key=_condition_sort_key))]
-
-    groups: list[tuple[str, list[ConditionInfo]]] = []
+    panels: list[_ConditionPanel] = []
     for chemical in chemicals_in_order:
-        group_conditions = sorted(
-            control_conditions + by_chemical[chemical], key=_condition_sort_key
+        control_buckets = by_chemical[chemical]
+        qualify_control = len(control_buckets) > 1
+        ordered_controls = sorted(
+            control_buckets,
+            key=lambda label: (
+                (0, _condition_sort_key(control_by_label[label]))
+                if label is not None and label in control_by_label
+                else (1, (1, "", "", float("inf"), ""))
+            ),
         )
-        groups.append((chemical, group_conditions))
-    return groups
+        for control_label in ordered_controls:
+            group_conditions = list(control_buckets[control_label])
+            if control_label is not None and control_label in control_by_label:
+                group_conditions.append(control_by_label[control_label])
+            group_conditions.sort(key=_condition_sort_key)
+            panels.append(
+                _ConditionPanel(
+                    chemical=chemical,
+                    control_label=control_label,
+                    conditions=group_conditions,
+                    qualify_control=qualify_control,
+                )
+            )
+    return panels
 
 
 def _slugify(value: str) -> str:
@@ -191,61 +266,88 @@ def _slugify(value: str) -> str:
     return slug
 
 
+def _collect_panel_stats(
+    panel: _ConditionPanel,
+    param_key: str,
+    *,
+    aggregates: Mapping[tuple[str, str], AggregateRecord],
+) -> dict[str, tuple[float | None, float | None]]:
+    """Precompute (mean, sem) per condition on the panel from pipeline aggregates."""
+    stats: dict[str, tuple[float | None, float | None]] = {}
+    for condition in panel.conditions:
+        record = aggregates.get((condition.label, param_key))
+        stats[condition.label] = (record.mean, record.sem) if record is not None else (None, None)
+    return stats
+
+
 def _build_condition_significance_stars(
-    observations: Sequence[Observation],
-    conditions: list[ConditionInfo],
+    observations_by_condition: Mapping[str, list[Observation]],
+    treatments_by_control: Mapping[str, set[str]],
     param_key: str,
 ) -> dict[str, str]:
-    control_labels = [condition.label for condition in conditions if condition.is_control]
-    if not control_labels:
-        return {}
-    control_label = control_labels[0]
-    try:
-        results = run_tukey_pairwise_against_control(observations, control_label=control_label)
-    except ValueError:
+    if not observations_by_condition or not treatments_by_control:
         return {}
 
     stars_by_condition: dict[str, str] = {}
-    for result in results:
-        if result.param != param_key:
+    for control_label, treatment_labels in treatments_by_control.items():
+        if not treatment_labels:
             continue
-        if result.stars:
-            stars_by_condition[result.condition] = result.stars
+        control_observations = observations_by_condition.get(control_label)
+        if not control_observations or len(control_observations) < 2:
+            continue
+
+        group_observations = list(control_observations)
+        for treatment_label in sorted(treatment_labels):
+            group_observations.extend(observations_by_condition.get(treatment_label, ()))
+        if len(group_observations) == len(control_observations):
+            continue
+
+        try:
+            results = run_tukey_pairwise_against_control(
+                group_observations,
+                control_label=control_label,
+            )
+        except ValueError:
+            continue
+
+        for result in results:
+            if result.param != param_key or result.condition not in treatment_labels:
+                continue
+            if result.stars:
+                stars_by_condition[result.condition] = result.stars
     return stars_by_condition
 
 
 def _build_param_figure(
-    param: ParamInfo,
-    conditions: list[ConditionInfo],
-    aggregates: dict[tuple[str, str], Any],
+    panel: _ConditionPanel,
     *,
-    observation_values: dict[tuple[str, str], list[tuple[float, int]]],
+    panel_stats: Mapping[str, tuple[float | None, float | None]],
+    panel_observations: Mapping[str, list[Observation]],
     activity_comparison_mode: Literal["bar", "jitter"] = "bar",
-    significance_stars: dict[str, str] | None = None,
+    significance_stars: Mapping[str, str] | None = None,
     color_by_experiment: bool = False,
-    experiment_color_map: dict[int, str] | None = None,
+    experiment_color_map: Mapping[int, str] | None = None,
 ) -> go.Figure:
     fig = go.Figure()
     apply_theme(fig)
 
     if activity_comparison_mode == "jitter":
         return _build_jitter_figure(
-            param,
-            conditions,
-            aggregates,
-            observation_values,
+            panel,
+            panel_stats=panel_stats,
+            panel_observations=panel_observations,
             significance_stars=significance_stars or {},
             color_by_experiment=color_by_experiment,
             experiment_color_map=experiment_color_map or {},
         )
 
     x_labels: list[str] = []
-    for condition in conditions:
+    for condition in panel.conditions:
         condition_label = escape_plot_text(condition.label)
-        record = aggregates.get((condition.label, param.key))
+        raw_mean, raw_sem = panel_stats.get(condition.label, (None, None))
 
-        mean = record.mean * 100 if record and record.mean is not None else None
-        sem = record.sem * 100 if record and record.sem is not None else None
+        mean = raw_mean * 100 if raw_mean is not None else None
+        sem = raw_sem * 100 if raw_sem is not None else None
 
         x_labels.append(condition_label)
         fig.add_trace(
@@ -276,14 +378,13 @@ def _build_param_figure(
 
 
 def _build_jitter_figure(
-    param: ParamInfo,
-    conditions: list[ConditionInfo],
-    aggregates: dict[tuple[str, str], Any],
-    observation_values: dict[tuple[str, str], list[tuple[float, int]]],
+    panel: _ConditionPanel,
     *,
-    significance_stars: dict[str, str],
+    panel_stats: Mapping[str, tuple[float | None, float | None]],
+    panel_observations: Mapping[str, list[Observation]],
+    significance_stars: Mapping[str, str],
     color_by_experiment: bool = False,
-    experiment_color_map: dict[int, str] | None = None,
+    experiment_color_map: Mapping[int, str] | None = None,
 ) -> go.Figure:
     fig = go.Figure()
     apply_theme(fig)
@@ -295,15 +396,15 @@ def _build_jitter_figure(
     REF_LINE_COLOR = "rgba(30, 30, 30, 0.55)"
     REF_BAND_COLOR = "rgba(30, 30, 30, 0.10)"
 
-    control_label = next((c.label for c in conditions if c.is_control), None)
+    max_y = 0.0
 
     # Control reference: real control mean (dotted line) +/- SEM (shaded band),
     # drawn first so the dots and mean bars sit on top of it.
-    if control_label is not None:
-        control_record = aggregates.get((control_label, param.key))
-        if control_record and control_record.mean is not None:
-            control_mean = control_record.mean * 100
-            control_sem = (control_record.sem or 0) * 100
+    if panel.control_label is not None:
+        raw_control_mean, raw_control_sem = panel_stats.get(panel.control_label, (None, None))
+        if raw_control_mean is not None:
+            control_mean = raw_control_mean * 100
+            control_sem = (raw_control_sem or 0) * 100
             fig.add_hline(
                 y=control_mean,
                 line_dash="dot",
@@ -318,14 +419,18 @@ def _build_jitter_figure(
                     line_width=0,
                     layer="below",
                 )
+            max_y = max(max_y, control_mean + control_sem)
 
     labels: list[str] = []
-    max_y = 0.0
     experiment_color_map = experiment_color_map or {}
-    for idx, condition in enumerate(conditions):
+    for idx, condition in enumerate(panel.conditions):
         label = escape_plot_text(condition.label)
         labels.append(label)
-        values = observation_values.get((condition.label, param.key), [])
+        values = [
+            (obs.value, obs.experiment_id)
+            for obs in panel_observations.get(condition.label, [])
+            if obs.value is not None
+        ]
 
         if values and color_by_experiment:
             # One trace per experiment within this condition, each colored
@@ -396,8 +501,8 @@ def _build_jitter_figure(
             )
             y_values = []
 
-        record = aggregates.get((condition.label, param.key))
-        mean = record.mean * 100 if record and record.mean is not None else None
+        raw_mean, _raw_sem = panel_stats.get(condition.label, (None, None))
+        mean = raw_mean * 100 if raw_mean is not None else None
         if mean is not None:
             # Red mean bar, matching the reference figure, instead of a marker.
             # x0/x1 use the loop index as a numeric offset around the category:
