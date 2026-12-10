@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from django.db.models import Prefetch
@@ -15,7 +15,14 @@ from ntx.analysis.pipeline import (
     run_experiment_analysis,
 )
 from ntx.metrics_store import fetch_experiment_metrics_frames
-from ntx.models import Condition, Experiment, OutlierMethod, Project, _normalize_well
+from ntx.models import (
+    ConcentrationUnit,
+    Condition,
+    Experiment,
+    OutlierMethod,
+    Project,
+    _normalize_well,
+)
 from ntx.reports.plotly.builders import PlotlyBuildContext, select_plot_builder
 from ntx.reports.plotly.contracts import (
     PlotlyCard,
@@ -105,10 +112,12 @@ def build_project_report_payload(
 
     Non-scatter reports use "params" and analyze the selected project-owned experiments
     ("experiment" and/or "experiments"), or all experiments in the project when none is selected.
-    "chemicals", "concentrations" and "experiments" cascade in that order: each one only accepts
-    values that exist together with the selections before it (empty = all); other values are
-    dropped. Invalid plot, experiment,
-    parameter, axis, well, display-mode, or outlier-method selections raise "ValueError".
+    "chemicals", "concentrations" and "experiments" cascade in that order: unknown top-level
+    chemicals raise "ValueError", while downstream concentrations and experiments that no longer
+    exist together with upstream selections are dropped (empty = all). Concentration values carry
+    their canonical unit symbol (e.g. "1 uM", "1 nM", or "1" when unitless). Invalid plot,
+    experiment, chemical, parameter, axis, well, display-mode, or outlier-method selections raise
+    "ValueError".
     """
     builder = select_plot_builder(plot)
     scatter_requested = builder.key == "scatter"
@@ -157,11 +166,11 @@ def build_project_report_payload(
             raise ValueError("Scatter plot requires an experiment.")
         scatter_experiment = selected_experiment
         experiment_ids = [selected_experiment.id]
-    else:
+    elif activity_comparison_requested or chemicals or concentrations:
         # Cascading filters, top to bottom: chemicals -> concentrations ->
-        # experiments. Each list only offers values that exist together with
-        # the selections above it. Selections that are no longer valid are
-        # dropped, not rejected. An empty selection means "all".
+        # experiments. Unknown top-level chemicals raise ValueError; downstream
+        # concentration and experiment selections that are no longer valid are
+        # dropped. An empty selection means "all".
         filters = _resolve_condition_filters(
             project,
             [item.id for item in project_experiments],
@@ -178,16 +187,16 @@ def build_project_report_payload(
         experiment_ids = [item.id for item in selected_experiments] or list(
             filters.available_experiment_ids
         )
+    else:
+        experiment_ids = [item.id for item in selected_experiments] or [
+            item.id for item in project_experiments
+        ]
 
     selected_outlier_method = OutlierMethod(outlier_method or project.outlier_method)
     result = run_experiment_analysis(experiment_ids, outlier_method=selected_outlier_method)
 
-    if filters.selected_chemicals or filters.selected_concentrations:
-        result = _filter_result_for_condition_selection(
-            result,
-            chemicals=filters.selected_chemicals,
-            concentrations=filters.selected_concentrations,
-        )
+    if filters.selected_condition_labels:
+        result = _filter_result_for_condition_selection(result, filters.selected_condition_labels)
 
     normalized_selected_wells: list[str] | None = None
     normalized_selected_wells_mode: Literal["mean", "individual"] | None = None
@@ -289,6 +298,9 @@ class _ConditionFilterSelection:
     available_concentrations: list[str] = field(default_factory=list)
     selected_concentrations: list[str] = field(default_factory=list)
     available_experiment_ids: list[int] = field(default_factory=list)
+    # Analysis labels of the non-control conditions that match the selection
+    # (empty when nothing is selected).
+    selected_condition_labels: set[str] = field(default_factory=set)
 
 
 def _resolve_condition_filters(
@@ -301,74 +313,94 @@ def _resolve_condition_filters(
     """Resolve the cascading filters from the project's non-control conditions.
 
     - Chemicals: every non-control chemical in the project (canonical name,
-      the same name the analysis labels use).
-    - Concentrations: those of the selected chemicals (all chemicals if none).
+      the same name the analysis labels use). Unknown requested chemicals raise
+      ValueError.
+    - Concentrations: canonical (value, unit) labels of the selected chemicals
+      (all chemicals if none), e.g. "1 nM", "1 uM", or "1" when unitless.
     - Experiments: those with a condition that matches both selections (all
       project experiments if nothing is selected).
 
-    Requested values that are not available are dropped.
+    Downstream concentration selections that are not available for the selected
+    chemicals are dropped. The matching conditions are returned as analysis
+    labels, built by the same function the pipeline uses.
     """
-    rows: list[tuple[int, str, Decimal | None]] = [
+    rows: list[tuple[Condition, str, tuple[Decimal, str] | None]] = [
         (
-            condition.experiment_id,
+            condition,
             (condition.chemical.canonical or condition.chemical).name,
-            condition.concentration,
+            (condition.concentration, _canonical_unit_symbol(condition.unit))
+            if condition.concentration is not None
+            else None,
         )
         for condition in Condition.objects.filter(
             experiment__project=project,
             is_control=False,
-        ).select_related("chemical__canonical")
+        ).select_related("chemical__canonical", "unit__canonical")
     ]
 
-    available_chemicals = sorted({name for _, name, _ in rows})
-    selected_chemicals = [
-        name for name in _normalize_text_values(chemicals) if name in available_chemicals
-    ]
+    available_chemicals = sorted({chemical for _, chemical, _ in rows})
+    selected_chemicals = _normalize_text_values(chemicals)
+    unknown_chemicals = [name for name in selected_chemicals if name not in available_chemicals]
+    if unknown_chemicals:
+        raise ValueError(f"Unknown chemical(s) requested: {', '.join(unknown_chemicals)}.")
     if selected_chemicals:
-        chemical_set = set(selected_chemicals)
-        rows = [row for row in rows if row[1] in chemical_set]
+        rows = [row for row in rows if row[1] in selected_chemicals]
 
-    # Decimal keys compare by value, so 1.000000 and 1 are one option.
-    labels_by_value: dict[Decimal, str] = {}
-    for _, _, value in rows:
-        if value is not None:
-            labels_by_value.setdefault(value, normalize_decimals(value))
-    available_concentrations = [labels_by_value[value] for value in sorted(labels_by_value)]
-    requested_concentrations = _normalize_text_values(concentrations)
-    selected_concentrations = [
-        option
-        for option in available_concentrations
-        if any(
-            _concentration_matches(float(option), candidate)
-            for candidate in requested_concentrations
-        )
-    ]
-    if selected_concentrations:
-        rows = [
-            row
-            for row in rows
-            if row[2] is not None
-            and any(
-                _concentration_matches(float(row[2]), candidate)
-                for candidate in selected_concentrations
-            )
-        ]
+    # (Decimal, unit) keys compare by exact value and canonical unit, so
+    # 1.000000 uM and 1 uM are one option while 1 nM and 1 uM stay distinct.
+    available_keys = sorted(
+        {key for _, _, key in rows if key is not None},
+        key=lambda key: (key[1] == "", key[1].lower(), key[1], key[0]),
+    )
+    requested_keys = {
+        _parse_concentration_token(value) for value in _normalize_text_values(concentrations)
+    }
+    selected_keys = [key for key in available_keys if key in requested_keys]
+    if selected_keys:
+        rows = [row for row in rows if row[2] in selected_keys]
 
-    if selected_chemicals or selected_concentrations:
-        matching_ids = {experiment_id for experiment_id, _, _ in rows}
-        available_experiment_ids = [
-            item_id for item_id in project_experiment_ids if item_id in matching_ids
-        ]
-    else:
-        available_experiment_ids = list(project_experiment_ids)
-
+    filtered = bool(selected_chemicals or selected_keys)
+    matching_ids = {condition.experiment_id for condition, _, _ in rows}
     return _ConditionFilterSelection(
         available_chemicals=available_chemicals,
         selected_chemicals=selected_chemicals,
-        available_concentrations=available_concentrations,
-        selected_concentrations=selected_concentrations,
-        available_experiment_ids=available_experiment_ids,
+        available_concentrations=[_format_concentration_option(*key) for key in available_keys],
+        selected_concentrations=[_format_concentration_option(*key) for key in selected_keys],
+        available_experiment_ids=[
+            item_id for item_id in project_experiment_ids if not filtered or item_id in matching_ids
+        ],
+        selected_condition_labels=(
+            {_condition_display_label(condition) for condition, _, _ in rows} if filtered else set()
+        ),
     )
+
+
+def _canonical_unit_symbol(unit: ConcentrationUnit | None) -> str:
+    if unit is None:
+        return ""
+    canonical = unit.canonical or unit
+    return (canonical.symbol or canonical.name).strip()
+
+
+def _format_concentration_option(value: Decimal, unit_symbol: str) -> str:
+    formatted_value = normalize_decimals(value)
+    return f"{formatted_value} {unit_symbol}".strip()
+
+
+def _parse_concentration_token(raw: str) -> tuple[Decimal, str] | None:
+    """Parse a concentration token like '1 uM', '1.0 uM', or '1' into (Decimal, unit)."""
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    parts = stripped.split(None, 1)
+    try:
+        value = Decimal(parts[0])
+    except InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    unit_symbol = parts[1].strip() if len(parts) > 1 else ""
+    return value, unit_symbol
 
 
 def _normalize_text_values(values: Sequence[str] | None) -> list[str]:
@@ -383,32 +415,15 @@ def _normalize_text_values(values: Sequence[str] | None) -> list[str]:
 
 def _filter_result_for_condition_selection(
     result: AnalysisPipelineResult,
-    *,
-    chemicals: Sequence[str],
-    concentrations: Sequence[str],
+    condition_labels: set[str],
 ) -> AnalysisPipelineResult:
-    """Keep conditions whose chemical AND concentration are selected (empty = any),
-    plus controls."""
-    if not chemicals and not concentrations:
-        return result
-
-    chemical_set = set(chemicals)
-    selected_labels: set[str] = set()
-    matched_non_control = False
-    for condition in result.labels.conditions:
-        if condition.is_control:
-            continue
-        if chemical_set and condition.chemical not in chemical_set:
-            continue
-        if concentrations and not any(
-            _concentration_matches(condition.concentration, candidate)
-            for candidate in concentrations
-        ):
-            continue
-        selected_labels.add(condition.label)
-        matched_non_control = True
-
-    if not matched_non_control:
+    """Keep the given non-control conditions plus their controls."""
+    selected_labels = {
+        condition.label
+        for condition in result.labels.conditions
+        if not condition.is_control and condition.label in condition_labels
+    }
+    if not selected_labels:
         raise ValueError("No conditions match the requested chemical/concentration selection.")
 
     relevant_controls = {
@@ -447,16 +462,6 @@ def _filter_result_for_condition_selection(
             record for record in result.outliers if record.condition_label in selected_labels
         ],
     )
-
-
-def _concentration_matches(value: float | None, candidate: str) -> bool:
-    if value is None:
-        return False
-    try:
-        target = float(candidate)
-    except ValueError:
-        return str(value) == candidate or str(value).rstrip("0").rstrip(".") == candidate
-    return abs(value - target) < 1e-9
 
 
 def _resolve_selected_params(

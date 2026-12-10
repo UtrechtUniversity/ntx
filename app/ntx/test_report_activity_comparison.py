@@ -422,11 +422,12 @@ def test_project_report_payload_applies_chemical_and_concentration_filters_to_ca
         plot="activity_comparison",
         params=["number_of_spikes"],
         chemicals=["ChemA"],
-        concentrations=["1"],
+        concentrations=["1 uM"],
     )
 
     assert payload["selected_chemicals"] == ["ChemA"]
-    assert payload["selected_concentrations"] == ["1"]
+    assert payload["available_concentrations"] == ["1 uM", "10 uM"]
+    assert payload["selected_concentrations"] == ["1 uM"]
     assert len(payload["cards"]) == 1
     card = payload["cards"][0]
     assert card["meta"]["chemical"] == "ChemA"
@@ -525,11 +526,7 @@ def test_filter_result_retains_only_relevant_controls_and_control_map_entries():
     )
 
     result = run_experiment_analysis([exp1.id, exp2.id])
-    filtered = _filter_result_for_condition_selection(
-        result,
-        chemicals=["ChemA"],
-        concentrations=["1"],
-    )
+    filtered = _filter_result_for_condition_selection(result, {"ChemA 1 uM"})
 
     assert [c.label for c in filtered.labels.conditions] == ["ChemA 1 uM", "DMSO (control)"]
     assert filtered.labels.control_map == {

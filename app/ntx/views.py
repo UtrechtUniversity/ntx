@@ -24,7 +24,6 @@ from .reports.service import (
     build_project_report_experiment_metadata_payload,
     build_project_report_payload,
 )
-from .utils import normalize_decimals
 
 
 class _ViewDecorator(Protocol):
@@ -104,25 +103,6 @@ def project_report(request: HttpRequest, slug: str) -> HttpResponse:
     experiments = [
         {"id": exp.id, "label": f"{exp.code} ({exp.pk})"} for exp in project.experiments.all()
     ]
-    # Initial filter options for "All experiments". The report API replaces them
-    # with the options for the selected experiment on every response. Use the
-    # canonical chemical name and skip controls, to match the analysis labels
-    # that the API filter compares against.
-    conditions = Condition.objects.filter(
-        experiment__project=project,
-        is_control=False,
-    ).select_related("chemical__canonical")
-    chemical_options = sorted(
-        {(condition.chemical.canonical or condition.chemical).name for condition in conditions}
-    )
-    concentration_options = sorted(
-        {
-            normalize_decimals(condition.concentration)
-            for condition in conditions
-            if condition.concentration is not None
-        },
-        key=float,
-    )
     return render(
         request,
         "ntx/project_report.html",
@@ -130,8 +110,6 @@ def project_report(request: HttpRequest, slug: str) -> HttpResponse:
             "project": project,
             "plot_options": plot_options,
             "experiments": experiments,
-            "chemical_options": chemical_options,
-            "concentration_options": concentration_options,
             "outlier_method_choices": OutlierMethod.choices,
         },
     )
