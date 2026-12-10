@@ -156,12 +156,19 @@ function projectReport(options = {}) {
       return `${labels.length} ${noun}`;
     },
 
+    abandonPendingLoad() {
+      // Drop any debounced filter load and invalidate the in-flight report
+      // response so it cannot overwrite newer state. Clear its loading flag so
+      // controls do not stay disabled while nothing is pending.
+      clearTimeout(this.filterLoadTimer);
+      this.requestId++;
+      this.loading = false;
+    },
+
     scheduleFilterLoad() {
       // Multi-select filters reload after a short pause, so ticking several
-      // boxes sends one request. Bump requestId now so a response that is
-      // already in flight cannot overwrite the new selection.
-      this.requestId++;
-      clearTimeout(this.filterLoadTimer);
+      // boxes sends one request.
+      this.abandonPendingLoad();
       this.filterLoadTimer = setTimeout(() => this.load(), 400);
     },
 
@@ -227,15 +234,8 @@ function projectReport(options = {}) {
         return;
       }
 
-      if (!this.normalizePlot()) {
-        return;
-      }
-
-      if (this.paramSelectionMode === "xy_axes") {
-        this.loadExperimentMetadata();
-      } else {
-        // Load the report once the component initializes.
-        this.load();
+      if (this.normalizePlot()) {
+        this.loadActivePlot();
       }
     },
 
@@ -249,6 +249,38 @@ function projectReport(options = {}) {
       this.errorMessage = "";
     },
 
+    clearReportOutput() {
+      this.cards = [];
+      this.experimentLegend = [];
+    },
+
+    selectPlot(option) {
+      if (!option || this.plot === option.value) {
+        return;
+      }
+      this.abandonPendingLoad();
+      this.plot = option.value;
+      this.normalizePlot();
+      this.loadActivePlot();
+    },
+
+    loadActivePlot() {
+      // Scatter (xy_axes) first loads the experiment's parameters and wells,
+      // then loads the report once both axes are set.
+      if (this.paramSelectionMode === "xy_axes") {
+        this.loadExperimentMetadata();
+      } else {
+        this.load();
+      }
+    },
+
+    setActivityComparisonMode(mode) {
+      if (this.activityComparisonMode !== mode) {
+        this.activityComparisonMode = mode;
+        this.load();
+      }
+    },
+
     normalizePlot() {
       if (this.plotOptions.length === 0) {
         // Without options we cannot pick a valid plot to request.
@@ -256,38 +288,28 @@ function projectReport(options = {}) {
         return false;
       }
 
-      if (!this.plot || !this.plotOptions.some((option) => option.value === this.plot)) {
-        // Ensure the plot key is always valid for the selector + API.
-        this.plot = this.plotOptions[0].value;
-      }
+      // Ensure the plot key is always valid for the selector + API, then sync
+      // the selection mode and clear the previous plot's output and errors.
+      const activePlotOption =
+        this.plotOptions.find((opt) => opt.value === this.plot) || this.plotOptions[0];
+      this.plot = activePlotOption.value;
+      this.paramSelectionMode = activePlotOption.param_selection_mode || "multiple";
+      this.clearReportOutput();
+      this.clearMessages();
 
-      // When plot changes, update the mode and clear cards and any errors
-      const activePlotOption = this.plotOptions.find((opt) => opt.value === this.plot);
-      if (activePlotOption) {
-        this.paramSelectionMode = activePlotOption.param_selection_mode || "multiple";
-        this.cards = []; // Clear previous plot cards
-        this.clearMessages();
-
-        // For xy_axes mode, don't auto-load - wait for parameter selection
-        if (this.paramSelectionMode === "xy_axes") {
-          this.xAxis = "";
-          this.yAxis = "";
-          this.selectedWells = [];
-          this.availableWells = [];
-          this.availableWellsExperiment = null;
-          // Scatter can't work with "All experiments" ("") - if the user
-          // previously had that selected while on a multiple-mode report,
-          // fall back to the first available experiment so it can load.
-          if (!this.selectedExperiment && this.experiments.length > 0) {
-            this.selectedExperiment =
-              this.selectedExperiments.length > 0
-                ? this.selectedExperiments[0]
-                : this.experiments[0].id;
-          }
-          return true;
+      if (this.paramSelectionMode === "xy_axes") {
+        // Axes, wells and parameters belong to one experiment; start fresh.
+        this.clearExperimentMetadata();
+        // Scatter can't work with "All experiments" ("") - if the user
+        // previously had that selected while on a multiple-mode report,
+        // fall back to the first available experiment so it can load.
+        if (!this.selectedExperiment && this.experiments.length > 0) {
+          this.selectedExperiment =
+            this.selectedExperiments.length > 0
+              ? this.selectedExperiments[0]
+              : this.experiments[0].id;
         }
       }
-
       return true;
     },
 
@@ -302,21 +324,12 @@ function projectReport(options = {}) {
     },
 
     experimentChanged() {
-      if (this.paramSelectionMode === "xy_axes") {
-        this.selectedWells = [];
-        this.availableParams = [];
-        this.availableWells = [];
-        this.availableWellsExperiment = null;
-        this.cards = [];
-        this.loadExperimentMetadata();
-      } else {
-        // Multiple-mode reports (bar/jitter, heatmap, concentration-response)
-        // already get available_params back from the main report payload for
-        // whichever experiment(s) are in scope, so there's no separate
-        // metadata round-trip needed here - just re-fetch the report.
-        this.cards = [];
-        this.load();
-      }
+      this.selectedWells = [];
+      this.availableParams = [];
+      this.availableWells = [];
+      this.availableWellsExperiment = null;
+      this.clearReportOutput();
+      this.loadExperimentMetadata();
     },
 
     clearExperimentMetadata() {
@@ -327,7 +340,7 @@ function projectReport(options = {}) {
       this.xAxis = "";
       this.yAxis = "";
       this.syncAxisSearchText();
-      this.cards = [];
+      this.clearReportOutput();
     },
 
     applyExperimentMetadata(payload) {
@@ -362,6 +375,13 @@ function projectReport(options = {}) {
           this.metadataLoading = false;
         }
       };
+      const fail = (message) => {
+        if (metadataRequestId === this.metadataRequestId) {
+          this.clearExperimentMetadata();
+          this.setError(message);
+        }
+        finish();
+      };
 
       const url = new URL(this.metadataUrl, window.location.origin);
       url.searchParams.set("experiment", String(requestedExperiment));
@@ -370,11 +390,7 @@ function projectReport(options = {}) {
       try {
         response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
       } catch (err) {
-        if (metadataRequestId === this.metadataRequestId) {
-          this.clearExperimentMetadata();
-          this.setError("Failed to fetch experiment metadata.");
-        }
-        finish();
+        fail("Failed to fetch experiment metadata.");
         return;
       }
       if (this.redirectToLoginIfUnauthenticated(response)) {
@@ -385,11 +401,7 @@ function projectReport(options = {}) {
       try {
         payload = await response.json();
       } catch (err) {
-        if (metadataRequestId === this.metadataRequestId) {
-          this.clearExperimentMetadata();
-          this.setError("Experiment metadata response was not valid JSON.");
-        }
-        finish();
+        fail("Experiment metadata response was not valid JSON.");
         return;
       }
 
@@ -401,9 +413,7 @@ function projectReport(options = {}) {
         return;
       }
       if (!response.ok) {
-        this.clearExperimentMetadata();
-        this.setError(payload.error || "Experiment metadata request failed.");
-        finish();
+        fail(payload.error || "Experiment metadata request failed.");
         return;
       }
 
@@ -548,19 +558,18 @@ function projectReport(options = {}) {
       if (Object.prototype.hasOwnProperty.call(payload, 'activity_comparison_mode')) {
         this.activityComparisonMode = payload.activity_comparison_mode;
       }
-      // Read back whether the backend considered coloring by experiment
-      // so the UI reflects server-side decisions (or defaults).
-      if (Object.prototype.hasOwnProperty.call(payload, 'color_by_experiment')) {
-        this.colorByExperiment = Boolean(payload.color_by_experiment);
-      }
+      // color_by_experiment is not read back: the backend only echoes the
+      // request flag, and the toggle is the user's preference to keep.
     },
 
     async load() {
+      clearTimeout(this.filterLoadTimer);
+
       if (
         this.paramSelectionMode === "xy_axes" &&
         (!this.selectedExperiment || !this.xAxis || !this.yAxis)
       ) {
-        this.cards = [];
+        this.clearReportOutput();
         return;
       }
 
@@ -574,13 +583,19 @@ function projectReport(options = {}) {
           this.loading = false;
         }
       };
+      // Failures of the latest request clear stale cards/legend so old plots
+      // do not sit alongside new filters; failures of stale requests are ignored.
+      const fail = (message) => {
+        if (requestId === this.requestId) {
+          this.clearReportOutput();
+          this.setError(message);
+        }
+        finish();
+      };
 
       if (!hasPlotly()) {
         // Plotly dependency is required for rendering charts.
-        this.setError(
-          "Plotly.js not loaded. Run `npm install` + `npm run dev` in `app/frontend`."
-        );
-        finish();
+        fail("Plotly.js not loaded. Run `npm install` + `npm run dev` in `app/frontend`.");
         return;
       }
 
@@ -591,11 +606,7 @@ function projectReport(options = {}) {
       try {
         response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
       } catch (err) {
-        // Network-level errors should not clear newer requests.
-        if (requestId === this.requestId) {
-          this.setError("Failed to fetch report JSON.");
-        }
-        finish();
+        fail("Failed to fetch report JSON.");
         return;
       }
       if (this.redirectToLoginIfUnauthenticated(response)) {
@@ -606,24 +617,17 @@ function projectReport(options = {}) {
       try {
         payload = await response.json();
       } catch (err) {
-        // Guard against non-JSON responses while keeping UI state consistent.
-        if (requestId === this.requestId) {
-          this.setError("Report response was not valid JSON.");
-        }
-        finish();
+        fail("Report response was not valid JSON.");
         return;
       }
 
       if (requestId !== this.requestId) {
         // Ignore stale responses if a newer request has started.
-        finish();
         return;
       }
 
       if (!response.ok) {
-        // Prefer API-provided errors but keep a fallback message.
-        this.setError(payload.error || "Report request failed.");
-        finish();
+        fail(payload.error || "Report request failed.");
         return;
       }
 

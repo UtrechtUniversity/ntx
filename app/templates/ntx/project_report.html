@@ -69,30 +69,7 @@
                 :aria-selected="plot === option.value"
                 :disabled="loading || metadataLoading"
                 role="tab"
-                @click="if (plot !== option.value) { 
-                  plot = option.value;
-                  paramSelectionMode = option.param_selection_mode;
-                  cards = [];
-                  errorMessage = '';
-                  xAxis = '';
-                  yAxis = '';
-                  xAxisSearch = '';
-                  yAxisSearch = '';
-                  selectedWells = [];
-                  availableWells = [];
-                  availableWellsExperiment = null;
-                  if (option.param_selection_mode === 'xy_axes') {
-                    availableParams = [];
-                    if (!selectedExperiment && experiments.length > 0) {
-                      selectedExperiment = selectedExperiments.length > 0
-                        ? selectedExperiments[0]
-                        : experiments[0].id;
-                    }
-                    loadExperimentMetadata();
-                  } else {
-                    load();
-                  }
-                }"
+                @click="selectPlot(option)"
               >
                 <span x-text="option.label"></span>
               </button>
@@ -118,7 +95,7 @@
                   : 'text-slate-700 hover:bg-slate-100'"
                 :aria-selected="activityComparisonMode === 'bar'"
                 :disabled="loading || metadataLoading"
-                @click="if (activityComparisonMode !== 'bar') { activityComparisonMode = 'bar'; load(); }"
+                @click="setActivityComparisonMode('bar')"
               >
                 Bar
               </button>
@@ -130,7 +107,7 @@
                   : 'text-slate-700 hover:bg-slate-100'"
                 :aria-selected="activityComparisonMode === 'jitter'"
                 :disabled="loading || metadataLoading"
-                @click="if (activityComparisonMode !== 'jitter') { activityComparisonMode = 'jitter'; load(); }"
+                @click="setActivityComparisonMode('jitter')"
               >
                 Jitter
               </button>

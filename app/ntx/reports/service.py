@@ -67,8 +67,7 @@ def build_project_report_experiment_metadata_payload(
     if selected_experiment is None:
         raise ValueError("Selected experiment does not belong to this project.")
 
-    frames = fetch_experiment_metrics_frames([selected_experiment.id])
-    param_keys = sorted({param for frame in frames for param in frame.metrics.params})
+    param_keys = sorted(_experiment_param_keys([selected_experiment.id]))
     available_params = _build_available_params(build_param_infos(param_keys))
 
     result = run_experiment_analysis(
@@ -230,10 +229,16 @@ def build_project_report_payload(
     available_keys = [param.key for param in available_params]
     available_key_set = set(available_keys)
     default_selected_params = [key for key in DEFAULT_REPORT_PARAMS if key in available_key_set]
+    analyzed_experiment_ids = set(experiment_ids)
     selected_params = _resolve_selected_params(
         requested_params=params,
         available_keys=available_keys,
         default_selected_params=default_selected_params,
+        excluded_experiment_ids=(
+            []
+            if scatter_requested
+            else [item.id for item in project_experiments if item.id not in analyzed_experiment_ids]
+        ),
     )
 
     if param_selection_mode == "xy_axes":
@@ -464,28 +469,35 @@ def _filter_result_for_condition_selection(
     )
 
 
+def _experiment_param_keys(experiment_ids: Sequence[int]) -> set[str]:
+    frames = fetch_experiment_metrics_frames(experiment_ids)
+    return {param for frame in frames for param in frame.metrics.params}
+
+
 def _resolve_selected_params(
     *,
     requested_params: Sequence[str] | None,
     available_keys: Sequence[str],
     default_selected_params: Sequence[str],
+    excluded_experiment_ids: Sequence[int] = (),
 ) -> list[str]:
     if not available_keys:
         return []
 
     available = set(available_keys)
-    normalized_requested = _normalize_param_keys(requested_params)
-    if not normalized_requested:
-        if default_selected_params:
-            return list(default_selected_params)
-        return list(available_keys)
+    requested = _normalize_param_keys(requested_params)
+    dropped = [key for key in requested if key not in available]
+    if dropped:
+        # Keys that only exist in experiments the filters excluded are stale
+        # selections, not unknown ones: drop them instead of rejecting.
+        stale = _experiment_param_keys(excluded_experiment_ids)
+        unknown = [key for key in dropped if key not in stale]
+        if unknown:
+            logger.error("Unknown report parameter keys requested: %s", ", ".join(unknown))
+            raise ValueError(f"Unknown parameter(s) requested: {', '.join(unknown)}.")
 
-    unknown = [key for key in normalized_requested if key not in available]
-    if unknown:
-        logger.error("Unknown report parameter keys requested: %s", ", ".join(unknown))
-        raise ValueError(f"Unknown parameter(s) requested: {', '.join(unknown)}.")
-
-    return normalized_requested
+    selected = [key for key in requested if key in available]
+    return selected or list(default_selected_params or available_keys)
 
 
 def _normalize_param_keys(params: Sequence[str] | None) -> list[str]:
