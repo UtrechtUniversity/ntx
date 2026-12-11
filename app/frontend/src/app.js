@@ -30,19 +30,38 @@ function projectReport(options = {}) {
     plotOptions: Array.isArray(options.plotOptions) ? options.plotOptions : [], // Options for selector.
     plot: typeof options.plot === "string" ? options.plot : "", // Current plot key.
     experiments: Array.isArray(options.experiments) ? options.experiments : [], // Experiment options for selector
-    selectedExperiment:
-      Array.isArray(options.experiments) && options.experiments.length > 0
-        ? options.experiments[0].id
-        : null, // Selected experiment id.
+    chemicalOptions: Array.isArray(options.chemicalOptions) ? options.chemicalOptions : [],
+    concentrationOptions: Array.isArray(options.concentrationOptions) ? options.concentrationOptions : [],
+    selectedExperiment: (() => {
+      // Single experiment for the scatter (xy_axes) plot, which needs one real
+      // id. The activity comparison plot uses selectedExperiments instead;
+      // heatmap and concentration-response always analyze every experiment.
+      const initialExperiments = Array.isArray(options.experiments) ? options.experiments : [];
+      if (initialExperiments.length === 0) {
+        return null;
+      }
+      const initialPlotOptions = Array.isArray(options.plotOptions) ? options.plotOptions : [];
+      const initialPlotOption = initialPlotOptions.find((opt) => opt.value === options.plot);
+      const initialMode = initialPlotOption ? initialPlotOption.param_selection_mode : "multiple";
+      return initialMode === "xy_axes" ? initialExperiments[0].id : "";
+    })(), // Selected experiment id, or "" for All experiments (multiple-mode reports only).
     outlierMethod: typeof options.outlierMethod === "string" ? options.outlierMethod : "",
     availableParams: [], // Parameter options returned by the report API.
     defaultSelectedParams: [], // Backend-provided default parameter keys.
     selectedParams: [], // Active parameter keys used for rendering.
     paramSelectionMode: "multiple", // Mode for parameter selection (multiple or xy_axes).
+    activityComparisonMode: "bar", // Display mode for the activity_comparison plot ("bar" or "jitter").
+    colorByExperiment: false, // Whether to color points by experiment in jitter mode
+    experimentLegend: [], // Shared {experiment_id, label, color} entries for the one legend rendered outside the plot frames.
     xAxis: "", // Selected X-axis parameter for scatter plot.
     yAxis: "", // Selected Y-axis parameter for scatter plot.
     selectedWells: [], // Selected wells for scatter plot (empty = all wells, single/multiple = subset).
     selectedWellsMode: "mean", // Display mode for multi-well scatter points.
+    selectedExperiments: [], // Activity comparison experiment ids (empty = all experiments).
+    selectedChemicals: [], // Activity comparison chemicals (empty = all chemicals).
+    selectedConcentrations: [], // Activity comparison concentrations (empty = all).
+    availableExperimentIds: null, // Experiment ids matching the chemical/concentration filters (null = all).
+    filterLoadTimer: null, // Debounce timer for multi-select filter changes.
     availableWells: [], // Well options for the selected experiment.
     availableWellsExperiment: null, // Experiment id represented by availableWells.
     xAxisSearch: "", // Search text for X-axis dropdown.
@@ -84,6 +103,84 @@ function projectReport(options = {}) {
       return Array.from(groupsBySection.values());
     },
 
+    get canColorByExperiment() {
+      // Only allow coloring by experiment for the activity_comparison plot when
+      // in jitter mode across more than one experiment (none selected = all).
+      const experimentsInScope =
+        this.selectedExperiments.length || this.experimentOptions.length;
+      return (
+        this.plot === "activity_comparison" &&
+        this.activityComparisonMode === "jitter" &&
+        experimentsInScope > 1
+      );
+    },
+
+    get experimentOptions() {
+      // Experiments offered in the activity comparison filter: only those that
+      // contain the selected chemicals/concentrations (all before the first load).
+      if (!Array.isArray(this.availableExperimentIds)) {
+        return this.experiments;
+      }
+      const allowed = new Set(this.availableExperimentIds.map(Number));
+      return this.experiments.filter((exp) => allowed.has(Number(exp.id)));
+    },
+
+    get experimentsSummary() {
+      return this.summarizeSelection(
+        this.selectedExperiments.map((id) => this.getExperimentLabel(id)),
+        "All experiments",
+        "experiments"
+      );
+    },
+
+    get chemicalsSummary() {
+      return this.summarizeSelection(this.selectedChemicals, "All chemicals", "chemicals");
+    },
+
+    get concentrationsSummary() {
+      return this.summarizeSelection(
+        this.selectedConcentrations,
+        "All concentrations",
+        "concentrations"
+      );
+    },
+
+    summarizeSelection(labels, allLabel, noun) {
+      // Button text for a multi-select: "All ...", the single label, or "N ...".
+      if (labels.length === 0) {
+        return allLabel;
+      }
+      if (labels.length === 1) {
+        return labels[0];
+      }
+      return `${labels.length} ${noun}`;
+    },
+
+    abandonPendingLoad() {
+      // Drop any debounced filter load and invalidate the in-flight report
+      // response so it cannot overwrite newer state. Clear its loading flag so
+      // controls do not stay disabled while nothing is pending.
+      clearTimeout(this.filterLoadTimer);
+      this.requestId++;
+      this.loading = false;
+    },
+
+    scheduleFilterLoad() {
+      // Multi-select filters reload after a short pause, so ticking several
+      // boxes sends one request.
+      this.abandonPendingLoad();
+      this.filterLoadTimer = setTimeout(() => this.load(), 400);
+    },
+
+    clearFilter(name) {
+      // name: "selectedExperiments" | "selectedChemicals" | "selectedConcentrations"
+      if (this[name].length === 0) {
+        return;
+      }
+      this[name] = [];
+      this.scheduleFilterLoad();
+    },
+
     filteredXParams() {
       if (this.xAxisSearch.length === 0) {
         return [];
@@ -116,6 +213,10 @@ function projectReport(options = {}) {
       const param = this.availableParams.find((p) => p.key === key);
       return param ? param.section : "";
     },
+    getExperimentLabel(experimentId) {
+      const exp = this.experiments.find((e) => Number(e.id) === Number(experimentId));
+      return exp ? exp.label : `Experiment ${experimentId}`;
+    },
 
     syncAxisSearchText() {
       this.xAxisSearch = this.xAxis
@@ -133,15 +234,8 @@ function projectReport(options = {}) {
         return;
       }
 
-      if (!this.normalizePlot()) {
-        return;
-      }
-
-      if (this.paramSelectionMode === "xy_axes") {
-        this.loadExperimentMetadata();
-      } else {
-        // Load the report once the component initializes.
-        this.load();
+      if (this.normalizePlot()) {
+        this.loadActivePlot();
       }
     },
 
@@ -155,6 +249,38 @@ function projectReport(options = {}) {
       this.errorMessage = "";
     },
 
+    clearReportOutput() {
+      this.cards = [];
+      this.experimentLegend = [];
+    },
+
+    selectPlot(option) {
+      if (!option || this.plot === option.value) {
+        return;
+      }
+      this.abandonPendingLoad();
+      this.plot = option.value;
+      this.normalizePlot();
+      this.loadActivePlot();
+    },
+
+    loadActivePlot() {
+      // Scatter (xy_axes) first loads the experiment's parameters and wells,
+      // then loads the report once both axes are set.
+      if (this.paramSelectionMode === "xy_axes") {
+        this.loadExperimentMetadata();
+      } else {
+        this.load();
+      }
+    },
+
+    setActivityComparisonMode(mode) {
+      if (this.activityComparisonMode !== mode) {
+        this.activityComparisonMode = mode;
+        this.load();
+      }
+    },
+
     normalizePlot() {
       if (this.plotOptions.length === 0) {
         // Without options we cannot pick a valid plot to request.
@@ -162,29 +288,28 @@ function projectReport(options = {}) {
         return false;
       }
 
-      if (!this.plot || !this.plotOptions.some((option) => option.value === this.plot)) {
-        // Ensure the plot key is always valid for the selector + API.
-        this.plot = this.plotOptions[0].value;
-      }
+      // Ensure the plot key is always valid for the selector + API, then sync
+      // the selection mode and clear the previous plot's output and errors.
+      const activePlotOption =
+        this.plotOptions.find((opt) => opt.value === this.plot) || this.plotOptions[0];
+      this.plot = activePlotOption.value;
+      this.paramSelectionMode = activePlotOption.param_selection_mode || "multiple";
+      this.clearReportOutput();
+      this.clearMessages();
 
-      // When plot changes, update the mode and clear cards and any errors
-      const activePlotOption = this.plotOptions.find((opt) => opt.value === this.plot);
-      if (activePlotOption) {
-        this.paramSelectionMode = activePlotOption.param_selection_mode || "multiple";
-        this.cards = []; // Clear previous plot cards
-        this.clearMessages();
-
-        // For xy_axes mode, don't auto-load - wait for parameter selection
-        if (this.paramSelectionMode === "xy_axes") {
-          this.xAxis = "";
-          this.yAxis = "";
-          this.selectedWells = [];
-          this.availableWells = [];
-          this.availableWellsExperiment = null;
-          return true;
+      if (this.paramSelectionMode === "xy_axes") {
+        // Axes, wells and parameters belong to one experiment; start fresh.
+        this.clearExperimentMetadata();
+        // Scatter can't work with "All experiments" ("") - if the user
+        // previously had that selected while on a multiple-mode report,
+        // fall back to the first available experiment so it can load.
+        if (!this.selectedExperiment && this.experiments.length > 0) {
+          this.selectedExperiment =
+            this.selectedExperiments.length > 0
+              ? this.selectedExperiments[0]
+              : this.experiments[0].id;
         }
       }
-
       return true;
     },
 
@@ -203,7 +328,7 @@ function projectReport(options = {}) {
       this.availableParams = [];
       this.availableWells = [];
       this.availableWellsExperiment = null;
-      this.cards = [];
+      this.clearReportOutput();
       this.loadExperimentMetadata();
     },
 
@@ -215,7 +340,7 @@ function projectReport(options = {}) {
       this.xAxis = "";
       this.yAxis = "";
       this.syncAxisSearchText();
-      this.cards = [];
+      this.clearReportOutput();
     },
 
     applyExperimentMetadata(payload) {
@@ -250,6 +375,13 @@ function projectReport(options = {}) {
           this.metadataLoading = false;
         }
       };
+      const fail = (message) => {
+        if (metadataRequestId === this.metadataRequestId) {
+          this.clearExperimentMetadata();
+          this.setError(message);
+        }
+        finish();
+      };
 
       const url = new URL(this.metadataUrl, window.location.origin);
       url.searchParams.set("experiment", String(requestedExperiment));
@@ -258,11 +390,7 @@ function projectReport(options = {}) {
       try {
         response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
       } catch (err) {
-        if (metadataRequestId === this.metadataRequestId) {
-          this.clearExperimentMetadata();
-          this.setError("Failed to fetch experiment metadata.");
-        }
-        finish();
+        fail("Failed to fetch experiment metadata.");
         return;
       }
       if (this.redirectToLoginIfUnauthenticated(response)) {
@@ -273,11 +401,7 @@ function projectReport(options = {}) {
       try {
         payload = await response.json();
       } catch (err) {
-        if (metadataRequestId === this.metadataRequestId) {
-          this.clearExperimentMetadata();
-          this.setError("Experiment metadata response was not valid JSON.");
-        }
-        finish();
+        fail("Experiment metadata response was not valid JSON.");
         return;
       }
 
@@ -289,9 +413,7 @@ function projectReport(options = {}) {
         return;
       }
       if (!response.ok) {
-        this.clearExperimentMetadata();
-        this.setError(payload.error || "Experiment metadata request failed.");
-        finish();
+        fail(payload.error || "Experiment metadata request failed.");
         return;
       }
 
@@ -338,13 +460,33 @@ function projectReport(options = {}) {
         if (this.selectedParams.length > 0) {
           url.searchParams.set("params", this.selectedParams.join(","));
         }
+        if (this.plot === "activity_comparison") {
+          url.searchParams.set("activity_comparison_mode", this.activityComparisonMode);
+          // Repeated params: chemical names may contain commas.
+          for (const experimentId of this.selectedExperiments) {
+            url.searchParams.append("experiment", String(experimentId));
+          }
+          for (const chemical of this.selectedChemicals) {
+            url.searchParams.append("chemical", chemical);
+          }
+          for (const concentration of this.selectedConcentrations) {
+            url.searchParams.append("concentration", concentration);
+          }
+        }
       }
 
       // Plot is required by the API, so always include a valid selection.
       url.searchParams.set("plot", this.plot);
-      // Scatter plots are always scoped to one experiment.
+      // Scatter is scoped to exactly one experiment; activity_comparison
+      // sends its experiment list above. Heatmap and concentration-response
+      // always analyze every experiment in the project - never send the
+      // filter for them.
       if (this.paramSelectionMode === "xy_axes" && this.selectedExperiment) {
         url.searchParams.set("experiment", String(this.selectedExperiment));
+      }
+      // Allow the jitter plot to request coloring by experiment.
+      if (this.canColorByExperiment && this.colorByExperiment) {
+        url.searchParams.set("color_by_experiment", "true");
       }
       url.searchParams.set("outlier_method", this.outlierMethod);
       return url;
@@ -366,11 +508,37 @@ function projectReport(options = {}) {
       if (payload.y_axis) {
         this.yAxis = payload.y_axis;
       }
+      // Cascading filters: chemicals -> concentrations -> experiments. The
+      // backend drops selections that are no longer valid; it omits null
+      // fields (exclude_none), so a missing key means "All".
+      if (this.plot === "activity_comparison") {
+        if (Array.isArray(payload.available_chemicals)) {
+          this.chemicalOptions = payload.available_chemicals;
+        }
+        if (Array.isArray(payload.available_concentrations)) {
+          this.concentrationOptions = payload.available_concentrations;
+        }
+        if (Array.isArray(payload.available_experiment_ids)) {
+          this.availableExperimentIds = payload.available_experiment_ids;
+        }
+        this.selectedExperiments = Array.isArray(payload.selected_experiments)
+          ? payload.selected_experiments
+          : [];
+        this.selectedChemicals = Array.isArray(payload.selected_chemicals)
+          ? payload.selected_chemicals
+          : [];
+        this.selectedConcentrations = Array.isArray(payload.selected_concentrations)
+          ? payload.selected_concentrations
+          : [];
+      }
       // Experiments metadata
       this.experiments = Array.isArray(payload.available_experiments)
         ? payload.available_experiments
         : this.experiments;
-      if (payload.selected_experiment) {
+      // selected_experiment is the scatter plot's single experiment. Other
+      // plots may also echo it (exactly one experiment in scope), but they
+      // track their selection in selectedExperiments, so ignore it there.
+      if (this.paramSelectionMode === "xy_axes" && payload.selected_experiment) {
         this.selectedExperiment = payload.selected_experiment;
         this.availableWells = Array.isArray(payload.available_wells)
           ? payload.available_wells
@@ -383,14 +551,25 @@ function projectReport(options = {}) {
         this.selectedWells = [];
       }
       this.selectedWellsMode = payload.selected_wells_mode || "mean";
+      // Only update activityComparisonMode if the backend explicitly
+      // returned it. Avoid overwriting the user's current selection when
+      // the response omits this field (which previously forced it back
+      // to "bar").
+      if (Object.prototype.hasOwnProperty.call(payload, 'activity_comparison_mode')) {
+        this.activityComparisonMode = payload.activity_comparison_mode;
+      }
+      // color_by_experiment is not read back: the backend only echoes the
+      // request flag, and the toggle is the user's preference to keep.
     },
 
     async load() {
+      clearTimeout(this.filterLoadTimer);
+
       if (
         this.paramSelectionMode === "xy_axes" &&
         (!this.selectedExperiment || !this.xAxis || !this.yAxis)
       ) {
-        this.cards = [];
+        this.clearReportOutput();
         return;
       }
 
@@ -404,13 +583,19 @@ function projectReport(options = {}) {
           this.loading = false;
         }
       };
+      // Failures of the latest request clear stale cards/legend so old plots
+      // do not sit alongside new filters; failures of stale requests are ignored.
+      const fail = (message) => {
+        if (requestId === this.requestId) {
+          this.clearReportOutput();
+          this.setError(message);
+        }
+        finish();
+      };
 
       if (!hasPlotly()) {
         // Plotly dependency is required for rendering charts.
-        this.setError(
-          "Plotly.js not loaded. Run `npm install` + `npm run dev` in `app/frontend`."
-        );
-        finish();
+        fail("Plotly.js not loaded. Run `npm install` + `npm run dev` in `app/frontend`.");
         return;
       }
 
@@ -421,11 +606,7 @@ function projectReport(options = {}) {
       try {
         response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
       } catch (err) {
-        // Network-level errors should not clear newer requests.
-        if (requestId === this.requestId) {
-          this.setError("Failed to fetch report JSON.");
-        }
-        finish();
+        fail("Failed to fetch report JSON.");
         return;
       }
       if (this.redirectToLoginIfUnauthenticated(response)) {
@@ -436,30 +617,30 @@ function projectReport(options = {}) {
       try {
         payload = await response.json();
       } catch (err) {
-        // Guard against non-JSON responses while keeping UI state consistent.
-        if (requestId === this.requestId) {
-          this.setError("Report response was not valid JSON.");
-        }
-        finish();
+        fail("Report response was not valid JSON.");
         return;
       }
 
       if (requestId !== this.requestId) {
         // Ignore stale responses if a newer request has started.
-        finish();
         return;
       }
 
       if (!response.ok) {
-        // Prefer API-provided errors but keep a fallback message.
-        this.setError(payload.error || "Report request failed.");
-        finish();
+        fail(payload.error || "Report request failed.");
         return;
       }
 
       // Normalize response payload so the template can render safely.
       this.applyPayload(payload);
       this.cards = Array.isArray(payload.cards) ? payload.cards : [];
+      // The experiment set is identical across every jitter card, so any
+      // one card's meta carries the shared legend data - falls back to []
+      // naturally when color-by-experiment is off (no card will have it).
+      const cardWithLegend = this.cards.find(
+        (card) => card.meta && Array.isArray(card.meta.experiment_legend) && card.meta.experiment_legend.length > 0
+      );
+      this.experimentLegend = cardWithLegend ? cardWithLegend.meta.experiment_legend : [];
       if (!this.cards.length) {
         // Let users know the API returned an empty report.
         this.setError("No plots available in the report payload.");
