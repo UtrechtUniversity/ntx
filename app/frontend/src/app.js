@@ -35,7 +35,7 @@ function projectReport(options = {}) {
     selectedExperiment: (() => {
       // Single experiment for the scatter (xy_axes) plot, which needs one real
       // id. The activity comparison plot uses selectedExperiments instead;
-      // heatmap and concentration-response always analyze every experiment.
+      // heatmap always analyzes every experiment.
       const initialExperiments = Array.isArray(options.experiments) ? options.experiments : [];
       if (initialExperiments.length === 0) {
         return null;
@@ -478,8 +478,8 @@ function projectReport(options = {}) {
       // Plot is required by the API, so always include a valid selection.
       url.searchParams.set("plot", this.plot);
       // Scatter is scoped to exactly one experiment; activity_comparison
-      // sends its experiment list above. Heatmap and concentration-response
-      // always analyze every experiment in the project - never send the
+      // sends its experiment list above. Heatmap
+      // always analyzes every experiment in the project - never send the
       // filter for them.
       if (this.paramSelectionMode === "xy_axes" && this.selectedExperiment) {
         url.searchParams.set("experiment", String(this.selectedExperiment));
